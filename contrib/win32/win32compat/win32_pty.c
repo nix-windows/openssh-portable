@@ -124,7 +124,9 @@ int exec_command_with_pty(int * pid, char* cmd, int in, int out, int err, unsign
 
 	flags = CREATE_NO_WINDOW;
 	debug3("pty commandline: %ls", pty_cmdline);
-	if (CreateProcessW(NULL, pty_cmdline, NULL, NULL, TRUE, flags, NULL, NULL, &si, &pi)) {
+	HANDLE filtered = get_session_filtered_token();
+	if (filtered ? CreateProcessAsUserW(filtered, NULL, pty_cmdline, NULL, NULL, TRUE, flags, NULL, NULL, &si, &pi) :
+	    CreateProcessW(NULL, pty_cmdline, NULL, NULL, TRUE, flags, NULL, NULL, &si, &pi)) {
 		if (register_child(pi.hProcess, pi.dwProcessId) == -1) {
 			TerminateProcess(pi.hProcess, 0);
 			CloseHandle(pi.hProcess);

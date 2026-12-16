@@ -35,6 +35,7 @@
 #define SECURITY_WIN32
 #define UMDF_USING_NTSTATUS 
 #include <Windows.h>
+#include <stdlib.h>
 #include <UserEnv.h>
 #include <Ntsecapi.h>
 #include <ntstatus.h>
@@ -47,6 +48,7 @@
 #include <Ntsecapi.h>
 #include <Strsafe.h>
 #include <sddl.h>
+#include <aclapi.h>
 #include <ntstatus.h>
 #include "misc_internal.h"
 #include "lsa_missingdefs.h"
@@ -92,6 +94,46 @@ done:
 		CloseHandle(hProcToken);
 
 	return;
+}
+
+void
+enable_process_privilege(const char *name, int enabled)
+{
+	EnablePrivilege(name, enabled);
+}
+
+/*
+ * HKLM\SOFTWARE\OpenSSH FilterAdministratorToken (DWORD, default 0): when
+ * nonzero, an administrator's session gets a split token as an interactive
+ * logon does (filtered, linked to the full one) instead of the full token
+ * of a Network logon.
+ */
+int
+filter_administrator_token_enabled(void)
+{
+	HKEY reg_key = NULL;
+	DWORD value = 0, size = sizeof(value), type = 0;
+
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, SSH_REGISTRY_ROOT, 0,
+	    KEY_QUERY_VALUE | KEY_WOW64_64KEY, &reg_key) != ERROR_SUCCESS)
+		return 0;
+	if (RegQueryValueExW(reg_key, L"FilterAdministratorToken", 0, &type,
+	    (LPBYTE)&value, &size) != ERROR_SUCCESS || type != REG_DWORD)
+		value = 0;
+	RegCloseKey(reg_key);
+	return value != 0;
+}
+
+/* EXPERIMENT: S4U logon type for session tokens when filtering; env override */
+static SECURITY_LOGON_TYPE
+s4u_logon_type(int impersonation)
+{
+	char *e;
+	if (!impersonation || !filter_administrator_token_enabled())
+		return Network;
+	if ((e = getenv("SSHD_S4U_LOGON_TYPE")) != NULL && atoi(e) > 0)
+		return (SECURITY_LOGON_TYPE)atoi(e);
+	return Interactive;
 }
 
 static BOOL
@@ -227,6 +269,21 @@ generate_s4u_user_token(wchar_t* user_cpn, int impersonation) {
 		goto done;
 
 	InitLsaString(&origin_name, "sshd");
+	SECURITY_LOGON_TYPE logon_type = s4u_logon_type(impersonation);
+	if (logon_type != Network) {
+		ret = LsaLogonUser(lsa_handle, &origin_name, logon_type, auth_package_id,
+			logon_info, (ULONG)logon_info_size, NULL, &source_context,
+			(PVOID*)&profile, &profile_size, &logon_id, &token, &quotas, &subStatus);
+		debug("%s: S4U LsaLogonUser() as logon type %d: Status 0x%08X SubStatus %d",
+			__FUNCTION__, (int)logon_type, ret, subStatus);
+		if (ret == STATUS_SUCCESS)
+			goto done;
+		if (profile) {
+			LsaFreeReturnBuffer(profile);
+			profile = NULL;
+		}
+		token = NULL;
+	}
 	if ((ret = LsaLogonUser(lsa_handle, &origin_name, Network, auth_package_id,
 		logon_info, (ULONG)logon_info_size, NULL, &source_context,
 		(PVOID*)&profile, &profile_size, &logon_id, &token, &quotas, &subStatus)) != STATUS_SUCCESS) {
@@ -887,3 +944,253 @@ done:
 }
 
 #pragma warning(pop)
+
+static DWORD
+token_integrity_rid(HANDLE token)
+{
+	DWORD buf[16];
+	DWORD len = 0;
+	TOKEN_MANDATORY_LABEL *label = (TOKEN_MANDATORY_LABEL *)buf;
+
+	if (!GetTokenInformation(token, TokenIntegrityLevel, buf, sizeof(buf), &len))
+		return 0;
+	return *GetSidSubAuthority(label->Label.Sid,
+	    *GetSidSubAuthorityCount(label->Label.Sid) - 1);
+}
+
+/*
+ * The UAC-filtered form of `token` (a primary token): the administrative
+ * builtin groups deny-only, privileges cut to the five UAC keeps, Medium
+ * integrity, the user as default owner. NULL on failure (logged).
+ */
+HANDLE
+filter_administrator_token(HANDLE token, DWORD flags)
+{
+	/* the groups UAC makes deny-only in a filtered token */
+	static const DWORD admin_rids[] = {
+		DOMAIN_ALIAS_RID_ADMINS, DOMAIN_ALIAS_RID_POWER_USERS,
+		DOMAIN_ALIAS_RID_ACCOUNT_OPS, DOMAIN_ALIAS_RID_SYSTEM_OPS,
+		DOMAIN_ALIAS_RID_PRINT_OPS, DOMAIN_ALIAS_RID_BACKUP_OPS,
+		DOMAIN_ALIAS_RID_RAS_SERVERS, DOMAIN_ALIAS_RID_NETWORK_CONFIGURATION_OPS,
+		DOMAIN_ALIAS_RID_CRYPTO_OPERATORS,
+	};
+	/* the privileges UAC leaves in a filtered token */
+	static const wchar_t *kept_privileges[] = {
+		SE_CHANGE_NOTIFY_NAME, SE_SHUTDOWN_NAME, SE_UNDOCK_NAME,
+		SE_INC_WORKING_SET_NAME, SE_TIME_ZONE_NAME,
+	};
+	SID_IDENTIFIER_AUTHORITY nt_authority = SECURITY_NT_AUTHORITY;
+	SID_IDENTIFIER_AUTHORITY label_authority = SECURITY_MANDATORY_LABEL_AUTHORITY;
+	SID_AND_ATTRIBUTES deny[ARRAYSIZE(admin_rids)] = { 0 };
+	DWORD n_deny = 0, len = 0, i, j, n_removed = 0;
+	TOKEN_PRIVILEGES *privs = NULL;
+	LUID_AND_ATTRIBUTES *removed = NULL;
+	TOKEN_USER *user = NULL;
+	TOKEN_MANDATORY_LABEL label = { 0 };
+	TOKEN_OWNER owner = { 0 };
+	PSID medium_sid = NULL;
+	HANDLE filtered = NULL;
+
+	for (i = 0; i < ARRAYSIZE(admin_rids); i++) {
+		if (!AllocateAndInitializeSid(&nt_authority, 2, SECURITY_BUILTIN_DOMAIN_RID,
+		    admin_rids[i], 0, 0, 0, 0, 0, 0, &deny[n_deny].Sid))
+			goto done;
+		n_deny++;
+	}
+
+	GetTokenInformation(token, TokenPrivileges, NULL, 0, &len);
+	if ((privs = malloc(len)) == NULL ||
+	    !GetTokenInformation(token, TokenPrivileges, privs, len, &len) ||
+	    (removed = calloc(privs->PrivilegeCount + 1, sizeof(*removed))) == NULL)
+		goto done;
+	for (i = 0; i < privs->PrivilegeCount; i++) {
+		BOOL keep = FALSE;
+		for (j = 0; j < ARRAYSIZE(kept_privileges); j++) {
+			LUID luid;
+			if (LookupPrivilegeValueW(NULL, kept_privileges[j], &luid) &&
+			    luid.LowPart == privs->Privileges[i].Luid.LowPart &&
+			    luid.HighPart == privs->Privileges[i].Luid.HighPart)
+				keep = TRUE;
+		}
+		if (!keep)
+			removed[n_removed++] = privs->Privileges[i];
+	}
+
+	if (!CreateRestrictedToken(token, flags, getenv("X_NODENY") ? 0 : n_deny, deny, getenv("X_NOPRIV") ? 0 : n_removed, removed,
+	    0, NULL, &filtered)) {
+		error("%s: CreateRestrictedToken failed with %d", __func__, GetLastError());
+		goto done;
+	}
+
+	/* an administrator's new objects are owned by Administrators: the user's instead */
+	len = 0;
+	GetTokenInformation(filtered, TokenUser, NULL, 0, &len);
+	if ((user = malloc(len)) == NULL ||
+	    !GetTokenInformation(filtered, TokenUser, user, len, &len))
+		goto fail;
+	owner.Owner = user->User.Sid;
+	if (!SetTokenInformation(filtered, TokenOwner, &owner, sizeof(owner))) {
+		error("%s: setting the token owner failed with %d", __func__, GetLastError());
+		goto fail;
+	}
+
+	/*
+	 * The default DACL (for the processes' own objects) and the token's own
+	 * DACL grant Administrators, deny-only here: the user and SYSTEM instead
+	 */
+	if (!getenv("X_NODACL")) {
+		PSECURITY_DESCRIPTOR sd = NULL;
+		BOOL present = FALSE, defaulted = FALSE;
+		PACL dacl = NULL;
+		TOKEN_DEFAULT_DACL dd = { 0 };
+		wchar_t *user_sddl = NULL, sddl[512];
+
+		if (!ConvertSidToStringSidW(user->User.Sid, &user_sddl))
+			goto fail;
+		swprintf_s(sddl, ARRAYSIZE(sddl), L"D:(A;;GA;;;%ls)(A;;GA;;;SY)(A;;GR;;;BA)", user_sddl);
+		LocalFree(user_sddl);
+		if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL) ||
+		    !GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted))
+			goto fail;
+		dd.DefaultDacl = dacl;
+		if (!SetTokenInformation(filtered, TokenDefaultDacl, &dd, sizeof(dd)))
+			debug("%s: setting the default DACL failed with %d", __func__, GetLastError());
+		/* the token object's own DACL: a duplicate made with it */
+		{
+			SECURITY_ATTRIBUTES sa = { sizeof(sa), sd, FALSE };
+			HANDLE dup = NULL;
+			if (getenv("X_NOTOKDACL") == NULL) {
+				if (DuplicateTokenEx(filtered, MAXIMUM_ALLOWED, &sa, SecurityImpersonation,
+				    TokenPrimary, &dup)) {
+					CloseHandle(filtered);
+					filtered = dup;
+				} else
+					debug("%s: DuplicateTokenEx failed with %d", __func__, GetLastError());
+			}
+		}
+		LocalFree(sd);
+	}
+
+	if (!AllocateAndInitializeSid(&label_authority, 1, SECURITY_MANDATORY_MEDIUM_RID,
+	    0, 0, 0, 0, 0, 0, 0, &medium_sid))
+		goto fail;
+	label.Label.Sid = medium_sid;
+	label.Label.Attributes = SE_GROUP_INTEGRITY;
+	if (!getenv("X_NOIL") && !SetTokenInformation(filtered, TokenIntegrityLevel, &label,
+	    sizeof(label) + GetLengthSid(medium_sid))) {
+		error("%s: setting Medium integrity failed with %d", __func__, GetLastError());
+		goto fail;
+	}
+	goto done;
+
+fail:
+	CloseHandle(filtered);
+	filtered = NULL;
+done:
+	for (i = 0; i < n_deny; i++)
+		FreeSid(deny[i].Sid);
+	if (medium_sid)
+		FreeSid(medium_sid);
+	free(privs);
+	free(removed);
+	free(user);
+	return filtered;
+}
+
+
+/*
+ * The window station and desktop sshd-session runs on grant the
+ * administrator through Administrators, which is deny-only in the filtered
+ * token: without the user's own ACE its processes fail to start
+ * (STATUS_DLL_INIT_FAILED).
+ */
+static void
+grant_user_window_station(HANDLE token)
+{
+	HANDLE objects[2] = { NULL, NULL };
+	wchar_t name[256];
+	TOKEN_USER *user = NULL;
+	DWORD len = 0, i;
+
+	/* reopened by name for WRITE_DAC, which the handles we start with may lack */
+	if (GetUserObjectInformationW(GetProcessWindowStation(), UOI_NAME, name, sizeof(name), &len))
+		objects[0] = OpenWindowStationW(name, FALSE, READ_CONTROL | WRITE_DAC);
+	if (GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), UOI_NAME, name, sizeof(name), &len))
+		objects[1] = OpenDesktopW(name, 0, FALSE, READ_CONTROL | WRITE_DAC);
+	debug3("%s: window station %p, desktop %p", __func__, objects[0], objects[1]);
+	len = 0;
+
+	GetTokenInformation(token, TokenUser, NULL, 0, &len);
+	if ((user = malloc(len)) == NULL || !GetTokenInformation(token, TokenUser, user, len, &len))
+		goto done;
+	for (i = 0; i < ARRAYSIZE(objects); i++) {
+		PACL dacl = NULL, new_dacl = NULL;
+		PSECURITY_DESCRIPTOR sd = NULL;
+		EXPLICIT_ACCESS_W ea = { 0 };
+		DWORD r;
+
+		if (objects[i] == NULL)
+			continue;
+		if ((r = GetSecurityInfo(objects[i], SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION,
+		    NULL, NULL, &dacl, NULL, &sd)) != ERROR_SUCCESS) {
+			debug("%s: GetSecurityInfo failed with %d", __func__, r);
+			continue;
+		}
+		ea.grfAccessPermissions = GENERIC_ALL;
+		ea.grfAccessMode = GRANT_ACCESS;
+		ea.grfInheritance = NO_INHERITANCE;
+		ea.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+		ea.Trustee.TrusteeType = TRUSTEE_IS_USER;
+		ea.Trustee.ptstrName = (LPWSTR)user->User.Sid;
+		if ((r = SetEntriesInAclW(1, &ea, dacl, &new_dacl)) == ERROR_SUCCESS &&
+		    (r = SetSecurityInfo(objects[i], SE_WINDOW_OBJECT, DACL_SECURITY_INFORMATION,
+		    NULL, NULL, new_dacl, NULL)) != ERROR_SUCCESS)
+			;
+		debug("%s: object %d: grant result %d", __func__, (int)i, r);
+		if (new_dacl)
+			LocalFree(new_dacl);
+		LocalFree(sd);
+	}
+done:
+	if (objects[0])
+		CloseWindowStation(objects[0]);
+	if (objects[1])
+		CloseDesktop(objects[1]);
+	free(user);
+}
+/*
+ * In the session's own sshd-session (running as the user), the token for
+ * the user's processes when they are to be filtered: a restricted copy of
+ * this process's token, which CreateProcessAsUser takes without
+ * SeAssignPrimaryTokenPrivilege. NULL for the unfiltered upstream path.
+ */
+HANDLE
+get_session_filtered_token(void)
+{
+	static int done = 0;
+	static HANDLE filtered = NULL;
+	HANDLE self = NULL;
+
+	if (done)
+		return filtered;
+	done = 1;
+
+	if (_stricmp(__progname, "sshd-session") != 0 || am_system() ||
+	    !filter_administrator_token_enabled())
+		return NULL;
+	if (!OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY |
+	    TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT, &self)) {
+		error("%s: OpenProcessToken failed with %d", __func__, GetLastError());
+		return NULL;
+	}
+	/* a standard user (Medium) has nothing to filter */
+	if (token_integrity_rid(self) > SECURITY_MANDATORY_MEDIUM_RID) {
+		if (!getenv("X_NOWINSTA"))
+			grant_user_window_station(self);
+		filtered = filter_administrator_token(self, getenv("X_LUA") ? LUA_TOKEN : 0);
+		debug("%s: the user's processes get a filtered token: %s", __func__,
+		    filtered ? "yes" : "FAILED");
+	}
+	CloseHandle(self);
+	return filtered;
+}

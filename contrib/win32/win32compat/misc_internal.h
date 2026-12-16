@@ -66,6 +66,10 @@ void invalid_parameter_handler(const wchar_t *, const wchar_t *, const wchar_t *
 void to_lower_case(char *s);
 void to_wlower_case(wchar_t *s);
 HANDLE get_user_token(const char* user, int impersonation);
+int filter_administrator_token_enabled(void);
+HANDLE filter_administrator_token(HANDLE token, DWORD flags);
+HANDLE get_session_filtered_token(void);
+void enable_process_privilege(const char *name, int enabled);
 HANDLE load_user_profile(HANDLE user_token, char* user);
 void unload_user_profile(HANDLE user_token, HANDLE profile);
 int create_directory_withsddl(wchar_t *path, wchar_t *sddl, BOOL check_permissions);

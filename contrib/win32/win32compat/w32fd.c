@@ -1159,6 +1159,10 @@ spawn_child_internal(const char* cmd, char *const argv[], STARTUPINFOEXW *si_ex,
 				b = CreateProcessAsUserW(as_user, NULL, t, NULL, NULL, TRUE, flags, NULL, NULL, &si_ex->StartupInfo, &pi);
 			}
 		}
+		else if (get_session_filtered_token() != NULL) {
+			debug3("spawning %ls as subprocess with the filtered token", t);
+			b = CreateProcessAsUserW(get_session_filtered_token(), NULL, t, NULL, NULL, TRUE, flags, NULL, NULL, &si_ex->StartupInfo, &pi);
+		}
 		else {
 			debug3("spawning %ls as subprocess", t);
 			b = CreateProcessW(NULL, t, NULL, NULL, TRUE, flags, NULL, NULL, &si_ex->StartupInfo, &pi);
