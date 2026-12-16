@@ -80,7 +80,7 @@ iocp_work(LPVOID lpParam)
 	while (1) {
 		con = NULL;
 		p_ol = NULL;
-		if (GetQueuedCompletionStatus(ioc_port, &bytes, &(ULONG_PTR)con, &p_ol, INFINITE) == FALSE) {
+		if (GetQueuedCompletionStatus(ioc_port, &bytes, (PULONG_PTR)&con, &p_ol, INFINITE) == FALSE) {
 			debug("iocp error: %d on %p", GetLastError(), con);
 			if (con)
 				agent_connection_on_error(con, GetLastError());
